@@ -50,7 +50,9 @@ start_firefox() {
   # --start-debugger-server refuses to start unless both remote-enabled and
   # chrome.enabled are true (checked on Firefox 157). Together with
   # prompt-connection=false they let any local process drive the browser
-  # through port 6000: this profile is for tests only.
+  # through port 6000: this profile is for tests only. max_resumed_crashes=-1
+  # turns off the Troubleshoot Mode prompt Firefox shows after a few starts it
+  # counts as crashed (killed before startup ended): it blocks the remote agent.
   cat <<'EOF' > "$PROFILE_DIR/user.js"
 user_pref("devtools.debugger.remote-enabled", true);
 user_pref("devtools.chrome.enabled", true);
@@ -58,6 +60,7 @@ user_pref("devtools.debugger.prompt-connection", false);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("app.update.auto", false);
 user_pref("app.update.enabled", false);
+user_pref("toolkit.startup.max_resumed_crashes", -1);
 EOF
 
   local firefox_bin
