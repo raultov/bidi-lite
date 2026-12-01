@@ -10,6 +10,7 @@
 use crate::error::{BidiError, BidiResult};
 use crate::rdp::client::RdpClient;
 use crate::rdp::resources::{Evaluation, FrameInfo};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 /// The thread and console actors of one target, and the connection.
@@ -86,7 +87,9 @@ impl TargetThread {
     /// Evaluates `expression` in a paused frame of this thread.
     ///
     /// The client's timeout applies twice: to the request and then to the
-    /// `evaluationResult` that follows it.
+    /// `evaluationResult` that follows it. A frame actor lives until the
+    /// thread resumes: Firefox answers an evaluation on it afterwards with a
+    /// `resultID` and no result, so it ends in [`BidiError::Timeout`].
     pub async fn evaluate_on_frame(
         &self,
         frame_actor: &str,
@@ -101,6 +104,30 @@ impl TargetThread {
         self.evaluate_with(json!({ "text": expression })).await
     }
 
+    /// Evaluates `expression` in this target's document with the object of
+    /// the grip `object_actor` bound as `_self` (`selectedObjectActor`).
+    ///
+    /// A grip only previews an object (ten properties, a nested object as its
+    /// class, a string as its first characters): `JSON.stringify(_self)` reads
+    /// it whole. Read a long answer with [`RdpClient::text_of`].
+    ///
+    /// The grip must be one this target's console gave: the result of an
+    /// evaluation, in a paused frame or not; it outlives the pause and dies
+    /// with the console (a navigation). With any other actor (another
+    /// target's grip, a grip of a frame's scopes or of its `this`, an unknown
+    /// actor) `_self` is not bound, and the evaluation answers a
+    /// `ReferenceError` in [`Evaluation::exception`]. To also see a paused
+    /// frame's variables, add `frameActor` through
+    /// [`TargetThread::evaluate_with`].
+    pub async fn evaluate_on_object(
+        &self,
+        object_actor: &str,
+        expression: &str,
+    ) -> BidiResult<Evaluation> {
+        self.evaluate_with(json!({ "text": expression, "selectedObjectActor": object_actor }))
+            .await
+    }
+
     async fn request(&self, method: &str, params: Value) -> BidiResult<()> {
         self.client
             .request(&self.thread_actor, method, params)
@@ -113,8 +140,13 @@ impl TargetThread {
             .await
     }
 
-    /// `evaluateJSAsync` on this target's console.
-    async fn evaluate_with(&self, params: Value) -> BidiResult<Evaluation> {
+    /// `evaluateJSAsync` on this target's console with `params` sent as given
+    /// (`text`, and any of `frameActor`, `selectedObjectActor`, `mapped`...),
+    /// then the `evaluationResult` that answers it.
+    ///
+    /// The client's timeout applies twice: to the request and then to the
+    /// `evaluationResult` that follows it.
+    pub async fn evaluate_with<P: Serialize>(&self, params: P) -> BidiResult<Evaluation> {
         self.client.evaluate_on(&self.console_actor, params).await
     }
 }

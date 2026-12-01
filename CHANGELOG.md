@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Evaluate on the object of a grip, and read a string grip whole (#3):
+  `TargetThread::evaluate_on_object` (`evaluateJSAsync` with
+  `selectedObjectActor`, the object bound as `_self`: `JSON.stringify(_self)`
+  reads an object a grip only previews), `TargetThread::evaluate_with` (now
+  public: `evaluateJSAsync` with any parameters, sent as given, such as
+  `frameActor` and `selectedObjectActor` together) and `RdpClient::text_of` (a
+  string as is, a `longString` grip fetched whole with `substring`; `None` for
+  a grip that holds no string).
+- The README documents, as measured on Firefox 161, which grips
+  `selectedObjectActor` accepts (only those the target's console gave; any
+  other actor leaves `_self` unbound: a `ReferenceError`), how long they live
+  (past `resume`, until the target navigates; a frame actor only until
+  `resume`), and when a string becomes a `longString` (10 000 UTF-16 code
+  units).
+
+### Changed
+- `Debugger::source_text` reads a `longString` through `RdpClient::text_of`,
+  and now requires the grip's `type: "longString"`, which Firefox always sends.
+
 ## [0.1.7] - 2026-11-26
 
 ### Added

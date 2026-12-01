@@ -17,7 +17,7 @@ use crate::rdp::protocol::{RdpPacket, encode_request};
 use crate::rdp::resources::Evaluation;
 use crate::transport::{self, Connection, Router, WeakWriter};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -235,7 +235,11 @@ impl RdpClient {
     ///
     /// The client's timeout applies twice: to the request and then to the
     /// `evaluationResult` that follows it.
-    pub(crate) async fn evaluate_on(&self, console: &str, params: Value) -> BidiResult<Evaluation> {
+    pub(crate) async fn evaluate_on<P: Serialize>(
+        &self,
+        console: &str,
+        params: P,
+    ) -> BidiResult<Evaluation> {
         // Subscribed before sending: the result is a later notification.
         let mut results = self.on_actor(console);
         let reply = self.request(console, "evaluateJSAsync", params).await?;
@@ -262,6 +266,34 @@ impl RdpClient {
                 timeout: limit,
             })
         })
+    }
+
+    /// The whole text of a string grip: a string as is, and a `longString`
+    /// grip (`{type: "longString", actor, length, initial}`) fetched from its
+    /// actor with `substring` from 0 to `length`. `None`, and nothing sent,
+    /// for a grip that holds no string.
+    ///
+    /// Firefox 161 sends a string of 10 000 UTF-16 code units or more as a
+    /// `longString`, with its first 1 000 as `initial`; `length` counts code
+    /// units. The actor lives as long as the one that gave the grip: an
+    /// evaluation's outlives a pause and dies with its console (a navigation).
+    pub async fn text_of(&self, grip: &Value) -> BidiResult<Option<String>> {
+        if let Some(text) = grip.as_str() {
+            return Ok(Some(text.to_string()));
+        }
+        let long = grip["type"] == "longString";
+        let (true, Some(actor), Some(length)) =
+            (long, grip["actor"].as_str(), grip["length"].as_u64())
+        else {
+            return Ok(None);
+        };
+        let whole = self
+            .request(actor, "substring", json!({ "start": 0, "end": length }))
+            .await?;
+        let text = whole
+            .str_field("substring")
+            .ok_or_else(|| BidiError::missing_field("substring", "substring"))?;
+        Ok(Some(text.to_string()))
     }
 
     /// The timeout every request of this client is bounded by.
@@ -1047,5 +1079,62 @@ mod tests {
 
         // Then the server sees the connection end
         server.wait_until_closed().await;
+    }
+
+    /// The `longString` actor of `rdp/evaluation-result-long-string.json`.
+    const LONG_JSON: &str = "server1.conn0.watcher22.process7//longstractor32";
+
+    /// The 30 014 characters that grip holds.
+    fn long_json() -> String {
+        format!("{{\"s\":\"{}\",\"n\":1}}", "z".repeat(30_000))
+    }
+
+    /// RDP-36: `text_of` returns a string as is and fetches a `longString` whole.
+    #[tokio::test]
+    async fn text_of_reads_a_string_grip_whole() {
+        // Given the long string grip Firefox answered, and its actor's substring
+        let grip = fixture("rdp/evaluation-result-long-string.json")["result"].clone();
+        let substring = rdp_reply(LONG_JSON, json!({ "substring": long_json() }));
+        let overrides = vec![((LONG_JSON, "substring"), vec![substring])];
+        let mut server = MockServer::start_rdp(rdp_firefox_like(overrides)).await;
+        let client = connected(&server).await;
+
+        // When a plain string and the long one are read
+        let short = client.text_of(&json!("{\"g\":1}")).await.expect("read");
+        let long = client.text_of(&grip).await.expect("read");
+
+        // Then the plain one is returned as is
+        assert_eq!(short.as_deref(), Some("{\"g\":1}"));
+        // And the long one whole, asked of its actor from 0 to its length
+        assert_eq!(long, Some(long_json()));
+        let asked = server.next_command_named("substring").await;
+        assert_eq!(asked["to"], LONG_JSON);
+        assert_eq!(
+            (&asked["start"], &asked["end"]),
+            (&json!(0), &json!(30_014))
+        );
+    }
+
+    /// RDP-37: `text_of` is `None` for a grip that holds no string, and asks nothing.
+    #[tokio::test]
+    async fn text_of_is_none_for_a_grip_that_is_no_string() {
+        // Given grips of values that are no string, an object's among them
+        let object = fixture("rdp/evaluation-result-no-self.json")["exception"].clone();
+        let mut server = MockServer::start_rdp(silent()).await;
+        let client = connected(&server).await;
+
+        // When their text is asked
+        for grip in [
+            json!(1),
+            json!(true),
+            json!(null),
+            json!({ "type": "undefined" }),
+            object,
+        ] {
+            // Then there is none
+            assert_eq!(client.text_of(&grip).await.expect("read"), None, "{grip}");
+        }
+        // And nothing was asked of Firefox
+        server.assert_no_command(QUIET).await;
     }
 }

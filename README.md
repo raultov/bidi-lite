@@ -183,6 +183,7 @@ use `http(s):`, `file:` or `about:blank`.
 | `Debugger.setBreakpointByUrl` | `Debugger::set_breakpoint` |
 | `Debugger.paused` | `Debugger::on_thread_state` + `parse_thread_states` |
 | `Debugger.evaluateOnCallFrame` | `Debugger::evaluate_on_frame` |
+| `Runtime.callFunctionOn` (an object of a pause) | `TargetThread::evaluate_on_object` (`_self`) + `RdpClient::text_of` |
 | `Debugger.resume` / `stepOver` / `stepInto` / `stepOut` | `resume` / `step_over` / `step_into` / `step_out` |
 | `Debugger.setPauseOnExceptions` | `set_pause_on_exceptions` |
 
@@ -332,6 +333,46 @@ debugger.detach().await?;
   actor; the debugger follows them.
 * One thread-state packet can carry several states (after a step: `resumed` and
   the new `paused`): read every state `parse_thread_states` returns.
+
+### Reading a value whole
+
+An evaluation answers with a *grip*, which only previews an object: its first
+ten properties, a nested object as its class, a string as its first
+characters. Run a function on the object itself, bound as `_self`, and read
+its answer whole:
+
+```rust
+let thread = debugger.thread(); // or thread_of(..), for a frame or a worker
+let grip = thread.evaluate_on_frame(&frame_actor, "order").await?;
+if let Some(object) = grip.result["actor"].as_str() {
+    let json = thread.evaluate_on_object(object, "JSON.stringify(_self)").await?;
+    let text = rdp.text_of(&json.result).await?; // None if it is no string
+}
+```
+
+* `evaluate_on_object(actor, text)` sends `evaluateJSAsync` with
+  `selectedObjectActor`. `evaluate_with(params)` sends any parameters as given,
+  e.g. `frameActor` and `selectedObjectActor` together, to also see the paused
+  frame's variables.
+* `RdpClient::text_of(grip)` returns a string as is, and fetches a `longString`
+  grip whole (`substring` from 0 to its `length`). `Debugger::source_text` reads
+  a big script the same way.
+* Measured on Firefox 161:
+  * **Which grips:** only those this target's console gave, i.e. the result of an
+    evaluation, in a paused frame or not. Any other actor leaves `_self`
+    unbound and the evaluation throws `ReferenceError: _self is not defined`
+    (in `Evaluation::exception`; it is not an error of the request). That
+    includes another target's grip (a frame of another origin, a worker), a
+    grip of a frame's scopes (`frame_environment`) or of its `this`, and an
+    unknown actor.
+  * **How long a grip lives:** a console's grip, and its `longString`, outlive
+    `resume` and later pauses; they die with the console, at the target's next
+    navigation (`noSuchActor` on the old console, `_self` unbound on the new
+    one). A frame actor lives until `resume`: an evaluation on it afterwards
+    gets no result and ends in `BidiError::Timeout`.
+  * **Long strings:** a string of 10 000 UTF-16 code units or more comes as a
+    `longString` grip with its first 1 000 as `initial`, and its `length` in
+    code units. 9 999 still comes whole.
 
 ### Iframes of another origin
 

@@ -1,0 +1,49 @@
+{
+  "errorMessageName": "JSMSG_NOT_DEFINED",
+  "exception": {
+    "actor": "server1.conn0.watcher22.process7//obj34",
+    "class": "ReferenceError",
+    "extensible": true,
+    "frozen": false,
+    "isError": true,
+    "ownPropertyLength": 4,
+    "preview": {
+      "columnNumber": 16,
+      "fileName": "debugger eval code",
+      "kind": "Error",
+      "lineNumber": 1,
+      "message": "_self is not defined",
+      "name": "ReferenceError",
+      "stack": "@debugger eval code:1:16\n"
+    },
+    "sealed": false,
+    "type": "object"
+  },
+  "exceptionDocURL": "https://developer.mozilla.org/docs/Web/JavaScript/Reference/Errors/Not_defined?utm_source=devtools&utm_medium=firefox-console-errors&utm_campaign=default",
+  "exceptionMessage": "ReferenceError: _self is not defined",
+  "exceptionStack": [
+    {
+      "columnNumber": 16,
+      "filename": "debugger eval code",
+      "functionName": null,
+      "lineNumber": 1,
+      "sourceId": "server1.conn0.watcher22.process7//source33"
+    }
+  ],
+  "frame": {
+    "column": 16,
+    "line": 1,
+    "source": "debugger eval code",
+    "sourceId": "server1.conn0.watcher22.process7//source33"
+  },
+  "from": "server1.conn0.watcher22.process7//consoleActor3",
+  "hasException": true,
+  "input": "JSON.stringify(_self)",
+  "result": {
+    "type": "undefined"
+  },
+  "resultID": "1796157682550.886-6",
+  "startTime": 1796157682550.886,
+  "timestamp": 1796157682551.902,
+  "type": "evaluationResult"
+}

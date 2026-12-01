@@ -394,24 +394,11 @@ impl Debugger {
             .body
             .get("source")
             .ok_or_else(|| BidiError::missing_field("source", "source"))?;
-        if let Some(text) = source.as_str() {
-            return Ok(text.to_string());
-        }
-
-        let (Some(actor), Some(length)) = (str_at(source, &["actor"]), source["length"].as_u64())
-        else {
-            return Err(BidiError::InternalError(
+        self.client.text_of(source).await?.ok_or_else(|| {
+            BidiError::InternalError(
                 "source returned neither a string nor a longString grip".to_string(),
-            ));
-        };
-        let whole = self
-            .client
-            .request(actor, "substring", json!({ "start": 0, "end": length }))
-            .await?;
-        whole
-            .str_field("substring")
-            .map(str::to_string)
-            .ok_or_else(|| BidiError::missing_field("substring", "substring"))
+            )
+        })
     }
 
     /// The first cached source whose text contains `needle`, and its line.
@@ -1740,6 +1727,131 @@ mod tests {
         let command = server.next_command().await;
         assert_eq!(command["text"], "1 + 1");
         assert!(command.get("frameActor").is_none(), "{command}");
+    }
+
+    /// The console answers an evaluation with `{resultID}`, then with the
+    /// captured `evaluationResult` `name`, re-addressed to come from it.
+    fn captured_evaluation(name: &str) -> Vec<RdpOverride> {
+        let result = fixture(name);
+        console_answers(vec![json!({ "resultID": result["resultID"] }), result])
+    }
+
+    /// DBG-90: `evaluate_on_object` binds the object of a grip as `_self`, in no frame.
+    #[tokio::test]
+    async fn evaluate_on_object_binds_the_object_as_self() {
+        // Given a console that answers the JSON text of an object
+        let (mut server, debugger) = attached(console_answers(vec![
+            json!({ "resultID": "r-1" }),
+            json!({ "type": "evaluationResult", "resultID": "r-1", "result": "{\"g\":1}" }),
+        ]))
+        .await;
+
+        // When an expression is evaluated on the object of a grip
+        let evaluation = debugger
+            .thread()
+            .evaluate_on_object("obj23", "JSON.stringify(_self)")
+            .await
+            .expect("evaluated");
+
+        // Then the console saw the text and the object, and no frame
+        let command = server.next_command().await;
+        assert_eq!(command["to"], CONSOLE);
+        assert_eq!(command["type"], "evaluateJSAsync");
+        assert_eq!(command["text"], "JSON.stringify(_self)");
+        assert_eq!(command["selectedObjectActor"], "obj23");
+        assert!(command.get("frameActor").is_none(), "{command}");
+        // And the result is the object's JSON text
+        assert_eq!(evaluation.result, "{\"g\":1}");
+    }
+
+    /// DBG-91: `evaluate_with` sends its parameters as given: an object in a paused frame.
+    #[tokio::test]
+    async fn evaluate_with_sends_the_params_as_given() {
+        // Given a console that answers an evaluation
+        let (mut server, debugger) = attached(console_answers(vec![
+            json!({ "resultID": "r-1" }),
+            json!({ "type": "evaluationResult", "resultID": "r-1", "result": "object string" }),
+        ]))
+        .await;
+
+        // When an evaluation names a frame, an object, and a parameter the crate does not know
+        let params = json!({
+            "text": "typeof _self + ' ' + typeof big",
+            "frameActor": "frame54",
+            "selectedObjectActor": "obj57",
+            "mapped": { "await": true },
+        });
+        let evaluation = debugger
+            .thread()
+            .evaluate_with(&params)
+            .await
+            .expect("evaluated");
+
+        // Then the console got exactly those parameters
+        let mut command = server.next_command().await;
+        assert_eq!(command["to"], CONSOLE);
+        assert_eq!(command["type"], "evaluateJSAsync");
+        let sent = command.as_object_mut().expect("a request");
+        sent.remove("to");
+        sent.remove("type");
+        assert_eq!(command, params);
+        // And the result is the one with its resultID
+        assert_eq!(evaluation.result, "object string");
+    }
+
+    /// The `longString` actor of `rdp/evaluation-result-long-string.json`.
+    const LONG_JSON: &str = "server1.conn0.watcher22.process7//longstractor32";
+
+    /// DBG-92: An object's long JSON text is read whole: its `longString` grip, then `substring`.
+    #[tokio::test]
+    async fn an_objects_long_json_is_read_whole() {
+        // Given a console that answers JSON.stringify(_self) with the long string Firefox sent
+        let whole = format!("{{\"s\":\"{}\",\"n\":1}}", "z".repeat(30_000));
+        let mut overrides = captured_evaluation("rdp/evaluation-result-long-string.json");
+        let substring = rdp_reply(LONG_JSON, json!({ "substring": whole }));
+        overrides.push(((LONG_JSON, "substring"), vec![substring]));
+        let (mut server, debugger) = attached(overrides).await;
+
+        // When the object's JSON is asked, then its text read
+        let evaluation = debugger
+            .thread()
+            .evaluate_on_object("obj29", "JSON.stringify(_self)")
+            .await
+            .expect("evaluated");
+        let text = debugger.client().text_of(&evaluation.result).await;
+
+        // Then the whole text is returned
+        assert_eq!(text.expect("read"), Some(whole));
+        // And it was asked of the grip's actor, from 0 to its length
+        let evaluated = server.next_command_named("evaluateJSAsync").await;
+        assert_eq!(evaluated["selectedObjectActor"], "obj29");
+        let asked = server.next_command_named("substring").await;
+        assert_eq!(asked["to"], LONG_JSON);
+        assert_eq!(
+            (&asked["start"], &asked["end"]),
+            (&json!(0), &json!(30_014))
+        );
+    }
+
+    /// DBG-93: An object the console does not hold leaves `_self` unbound: a `ReferenceError`, not an error.
+    #[tokio::test]
+    async fn an_object_the_console_does_not_hold_throws() {
+        // Given a console that answers as Firefox does for an actor it does not hold
+        let overrides = captured_evaluation("rdp/evaluation-result-no-self.json");
+        let (_server, debugger) = attached(overrides).await;
+
+        // When an expression is evaluated on it
+        let evaluation = debugger
+            .thread()
+            .evaluate_on_object("server1.conn0.child9/obj999", "JSON.stringify(_self)")
+            .await
+            .expect("not an error");
+
+        // Then the evaluation threw a ReferenceError, reported in its exception
+        let exception = evaluation.exception.expect("an exception");
+        assert_eq!(exception["class"], "ReferenceError");
+        let message = &evaluation.raw["exceptionMessage"];
+        assert_eq!(message, "ReferenceError: _self is not defined");
     }
 
     fn new_target(actor: &str, thread: &str, console: &str) -> Value {
@@ -3741,6 +3853,75 @@ mod tests {
         );
         let paused = paused.expect("a pause, resumed through its thread");
         assert!(workers.iter().any(|w| w.actor == paused), "{paused}");
+    }
+
+    /// A page that loads `/app.js`.
+    const APP_PAGE: &str = "<!doctype html><script src=\"/app.js\"></script>";
+    /// `go()` hands `hit` an object of 43 keys, one a string of 20 000
+    /// characters: its grip previews 10 keys and the string's first 1 000.
+    /// Line 2 is breakable.
+    const APP_SCRIPT: &str = "function hit(obj) {\n  return obj;\n}\n\
+        window.go = () => { const obj = { a: { b: 1 }, when: new Date(0), s: 'y'.repeat(20000) }; \
+        for (let i = 0; i < 40; i++) obj['k' + i] = i; return hit(obj); };\n";
+
+    /// DBG-94: Real Firefox: a paused frame's object is read whole through
+    /// its grip, and the grip outlives the pause.
+    #[tokio::test]
+    #[ignore = "needs a running Firefox on :9222 and :6000 (tests/firefox.sh start)"]
+    async fn real_firefox_reads_a_paused_frames_object_whole() {
+        // Given a tab paused in `hit`, with the object in a local
+        let (origin, browser, rdp, tab) = real_firefox_tab(APP_PAGE, APP_SCRIPT).await;
+        let debugger = Debugger::attach_to_context(&rdp, tab.context_id())
+            .await
+            .expect("attach");
+        let script = format!("{origin}/app.js");
+        let breakable = breakable_line_2(&debugger, &script).await;
+        debugger
+            .set_breakpoint(&location(&script, 2, None), None)
+            .await
+            .expect("set");
+        let mut states = debugger.on_thread_state();
+        evaluate_in(&tab, "setTimeout(go, 0); 1").await;
+        let paused = timeout(Duration::from_secs(5), states.next()).await;
+        let packet = paused.expect("paused").expect("a state").expect("a packet");
+        let frame = parse_thread_states(&packet)
+            .into_iter()
+            .find_map(|state| match state {
+                ThreadState::Paused { frame, .. } => frame,
+                ThreadState::Resumed => None,
+            });
+        let frame = frame.expect("a paused frame").actor;
+
+        // When the local's grip is taken, and its JSON text asked of its object
+        let thread = debugger.thread();
+        let grip = thread.evaluate_on_frame(&frame, "obj").await.expect("grip");
+        let object = grip.result["actor"].as_str().expect("an object grip");
+        let json = thread
+            .evaluate_on_object(object, "JSON.stringify(_self)")
+            .await
+            .expect("evaluated");
+        let text = rdp.text_of(&json.result).await.expect("read");
+        // And, once resumed, the grip is asked again
+        thread.resume().await.expect("resumed");
+        let keys = thread
+            .evaluate_on_object(object, "Object.keys(_self).length")
+            .await
+            .expect("evaluated");
+        let _ = debugger.detach().await;
+        let _ = tab.close().await;
+        let _ = browser.end().await;
+
+        // Then the JSON came as a long string, and was read whole
+        assert!(matches!(breakable, Breakable::At(_)), "{breakable:?}");
+        assert_eq!(json.result["type"], "longString", "{}", json.raw);
+        let value: Value = serde_json::from_str(&text.expect("a string")).expect("JSON");
+        let read = value.as_object().expect("an object");
+        assert_eq!(read.len(), 43);
+        assert_eq!(value["a"]["b"], 1);
+        assert_eq!(value["when"], "1970-01-01T00:00:00.000Z");
+        assert_eq!(value["s"].as_str().map(str::len), Some(20_000));
+        // And the grip still held the object after the pause
+        assert_eq!(keys.result, 43, "{}", keys.raw);
     }
 
     /// DBG-77: Real Firefox: the tab's service worker is followed, a

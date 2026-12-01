@@ -100,3 +100,12 @@ a page of `127.0.0.1` that starts `/dw/worker.js` with `new Worker()`, the tab's
 In the `sw-*` and `worker-*` forms, `from` is the watcher (`watcher185`, `watcher59`) while the target
 actors start with another actor's prefix (`watcher184.process26//`, `watcher58.process8//`): the prefix
 is the content-process connection the watcher forwards through, as Firefox sent it, not an edit.
+
+Captured in the evaluation probe (issue #3, Firefox 161.0, visible window, `tests/firefox.sh`) on a page of
+`127.0.0.1`, from the tab's console actor, not paused:
+- `evaluation-result-long-string.json`: `evaluationResult` of `evaluateJSAsync {text: "JSON.stringify(_self)",
+  selectedObjectActor}` on the grip of an object holding a string of 30 000 characters: the answer is a
+  `longString` grip (`actor`, `length` 30 014, its first 1 000 characters as `initial`).
+- `evaluation-result-no-self.json`: `evaluationResult` of the same evaluation with a `selectedObjectActor`
+  the console does not hold: `_self` is not bound, so the text throws a `ReferenceError` (`exception`,
+  `exceptionMessage`, `hasException: true`, `result: {type: "undefined"}`).

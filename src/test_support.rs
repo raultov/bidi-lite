@@ -446,6 +446,14 @@ const FIXTURES: &[(&str, &str)] = &[
         include_str!("../tests/fixtures/rdp/evaluation-result.json"),
     ),
     (
+        "rdp/evaluation-result-long-string.json",
+        include_str!("../tests/fixtures/rdp/evaluation-result-long-string.json"),
+    ),
+    (
+        "rdp/evaluation-result-no-self.json",
+        include_str!("../tests/fixtures/rdp/evaluation-result-no-self.json"),
+    ),
+    (
         "rdp/forwarding-cancelled.json",
         include_str!("../tests/fixtures/rdp/forwarding-cancelled.json"),
     ),
