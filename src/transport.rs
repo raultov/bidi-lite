@@ -6,6 +6,7 @@
 //! clients from duplicating the connection plumbing.
 
 use crate::error::{BidiError, BidiResult};
+use crate::well_formed::well_formed;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
@@ -207,7 +208,7 @@ async fn read_loop<R: Router>(
 ) {
     while let Some(frame) = source.next().await {
         match frame {
-            Ok(Message::Text(text)) => router.route(text.as_str()),
+            Ok(Message::Text(text)) => router.route(&well_formed(text.as_str())),
             Ok(Message::Close(_)) => break,
             // Pings are answered by tungstenite; binary frames mean nothing here.
             Ok(_) => {}
@@ -547,6 +548,27 @@ mod tests {
                 Err(oneshot::TryRecvError::Disconnected)
             ));
         }
+    }
+
+    /// TRN-11: A frame holding a lone surrogate escape (a page's string with
+    /// half of a pair) reaches the router with U+FFFD in its place, so it
+    /// parses (browser-control-mcp#262).
+    #[tokio::test]
+    async fn lone_surrogates_reach_the_router_replaced() {
+        // Given a connection to a mock server
+        let server = MockServer::start(silent()).await;
+        let (router, mut probe) = recording_router();
+        let _connection = open(&server.ws_url(), router).await.expect("connect");
+
+        // When the server pushes a frame holding "a\ud800b"
+        server.push_raw(r#"{"id":1,"type":"success","result":{"value":"a\ud800b"}}"#);
+
+        // Then the router gets it with the replacement character's escape
+        let frame = next_frame(&mut probe).await;
+        assert_eq!(
+            frame,
+            r#"{"id":1,"type":"success","result":{"value":"a\ufffdb"}}"#
+        );
     }
 
     /// CLI-10: Capacity zero degrades to one.

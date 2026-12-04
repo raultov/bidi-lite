@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A message holding a lone UTF-16 surrogate escape (`\ud800`: a page's string
+  with half of a pair, returned, thrown or logged) is read with U+FFFD in its
+  place, on BiDi and RDP connections alike. serde_json refuses such an escape,
+  so the message was dropped: its command waited for the 10 s timeout and an
+  event (a console message) was lost (browser-control-mcp#262).
+
 ## [0.1.8] - 2026-12-01
 
 ### Added

@@ -116,6 +116,16 @@ in one frame, and the WebSocket library's default 16 MiB frame limit used to
 close the connection on a larger reply (a huge `script.evaluate` result, a big
 page or source).
 
+### Lone surrogates
+
+A page can hold a string with half of a UTF-16 surrogate pair (`'a\ud800'`),
+which Firefox writes in its JSON as the escape `\ud800`. Rust strings cannot
+hold it and serde_json refuses it, so such a message used to be dropped: its
+command waited for the timeout, and an event was lost. Before routing, every
+message (BiDi and RDP) has each lone surrogate escape replaced by `\ufffd`
+(U+FFFD), as `String.prototype.toWellFormed` does in the page; a surrogate
+pair is kept.
+
 ### Event loss and `BidiError::Lagged`
 
 One connection carries the events of every module of every tab through a single

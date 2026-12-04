@@ -856,4 +856,36 @@ mod tests {
         assert_eq!(pending_len(&client), 0);
         assert!(commands.try_recv().is_err(), "nothing may be written");
     }
+
+    /// CLI-24: A reply and an event holding a lone surrogate (a page's
+    /// string with half of a pair) reach their callers with U+FFFD in its
+    /// place: the reply was dropped and its command waited for the timeout
+    /// (browser-control-mcp#262).
+    #[tokio::test]
+    async fn lone_surrogates_reach_callers_replaced() {
+        // Given a connected client with a command in flight and a subscriber
+        let mut server = MockServer::start(silent()).await;
+        let client = BidiClient::connect(&server.ws_url(), Duration::from_secs(5))
+            .await
+            .expect("connect");
+        let mut events = client.on_module("log");
+        let in_flight = call(&client, "script.evaluate", json!({}));
+        let id = server.next_command().await["id"].clone();
+
+        // When the server sends an event and the reply, each holding "\ud800"
+        server
+            .push_raw(r#"{"type":"event","method":"log.entryAdded","params":{"text":"c\ud800"}}"#);
+        server.push_raw(&format!(
+            r#"{{"id":{id},"type":"success","result":{{"value":"a\ud800b"}}}}"#
+        ));
+
+        // Then both arrive, with U+FFFD for the lone half
+        let event = timeout(WAIT, events.next())
+            .await
+            .expect("an event within 2 s");
+        let event = event.expect("the stream is open").expect("not a lag");
+        assert_eq!(event.params.expect("params")["text"], "c\u{FFFD}");
+        let reply = finish(in_flight).await.expect("the reply");
+        assert_eq!(reply.result.expect("a result")["value"], "a\u{FFFD}b");
+    }
 }

@@ -148,6 +148,7 @@ pub mod rdp;
 mod session;
 pub mod tab;
 mod transport;
+mod well_formed;
 
 #[cfg(test)]
 mod test_support;
