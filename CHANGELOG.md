@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-27
+
 ### Fixed
 - A reply that cannot be parsed no longer blocks its RDP actor. It was dropped,
   so the actor's request timed out and every later one to it did too, never sent,
