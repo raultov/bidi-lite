@@ -120,7 +120,7 @@ impl BidiClient {
         let params = json!({ "capabilities": capabilities });
         let response = match self.send_raw_command("session.new", params).await {
             Ok(response) => response,
-            Err(error @ BidiError::Timeout { .. }) => {
+            Err(error @ (BidiError::Timeout { .. } | BidiError::UnreadableReply { .. })) => {
                 // Firefox may have created it anyway, and an open session nobody holds
                 // makes it refuse every new one until it restarts.
                 let _ = self.send_raw_command("session.end", NoParams).await;
@@ -254,7 +254,7 @@ fn session_info(response: &WsResponse) -> BidiResult<SessionInfo> {
 mod tests {
     use super::*;
     use crate::test_support::{
-        MockServer, answering, close_marker, error, firefox_like, fixture_for,
+        MockServer, answering, close_marker, error, firefox_like, fixture_for, nested,
     };
     use serde_json::json;
 
@@ -531,6 +531,29 @@ mod tests {
         assert!(matches!(result, Err(BidiError::Timeout { .. })));
         // And the session Firefox may have created anyway is ended, or it would block Firefox
         server.next_command_named("session.end").await;
+    }
+
+    /// SES-24: A `session.new` whose reply cannot be parsed is followed by
+    /// `session.end`: the session exists, and nobody holds it (#4).
+    #[tokio::test]
+    async fn session_new_with_an_unreadable_reply_is_ended() {
+        // Given a Firefox whose reply to session.new nests too deep to be parsed
+        let handler = answering(firefox_like(vec![]), "session.new", |_| vec![]);
+        let mut server = MockServer::start(handler).await;
+        let host = server.host();
+        let starting =
+            tokio::spawn(async move { BidiClient::new(&host, Duration::from_secs(60)).await });
+        let id = server.next_command_named("session.new").await["id"].clone();
+        let deep = nested(5000);
+        server.push_raw(&format!(
+            r#"{{"type":"success","id":{id},"result":{deep}}}"#
+        ));
+
+        // When the session is started / Then the session is ended
+        server.next_command_named("session.end").await;
+        // And the caller hears that the reply could not be read
+        let result = starting.await.expect("it does not panic");
+        assert!(matches!(result, Err(BidiError::UnreadableReply { .. })));
     }
 
     /// SES-21: A `session.end` error other than a lost connection keeps the session.

@@ -143,6 +143,7 @@ pub mod browser;
 pub mod client;
 pub mod error;
 pub mod event_filter;
+mod nesting;
 pub mod protocol;
 pub mod rdp;
 mod session;

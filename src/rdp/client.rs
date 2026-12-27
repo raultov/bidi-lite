@@ -13,7 +13,7 @@ use crate::client::EVENT_CHANNEL_CAPACITY;
 use crate::error::{BidiError, BidiResult};
 use crate::event_filter::EventFilter;
 use crate::protocol::NoParams;
-use crate::rdp::protocol::{RdpPacket, encode_request};
+use crate::rdp::protocol::{RdpPacket, encode_request, unreadable_reply_from};
 use crate::rdp::resources::Evaluation;
 use crate::transport::{self, Connection, Router, WeakWriter};
 use serde::{Deserialize, Serialize};
@@ -30,10 +30,13 @@ use tracing::{debug, trace};
 /// What the actor queues guard, for the poisoned-lock error.
 const ACTOR_QUEUES: &str = "RDP actor queues";
 
+/// What answers a request: its packet, or why that could not be parsed.
+type Reply = serde_json::Result<RdpPacket>;
+
 /// A request waiting for its turn on an actor.
 struct Queued {
     payload: String,
-    reply: oneshot::Sender<RdpPacket>,
+    reply: oneshot::Sender<Reply>,
 }
 
 /// Requests of one actor: at most one on the wire, the rest queued.
@@ -44,7 +47,7 @@ struct ActorQueue {
     /// If that caller timed out the receiver is gone, but the entry stays: Firefox
     /// still owes a reply, and consuming it here is what keeps the next request
     /// from being handed the wrong one.
-    active: Option<oneshot::Sender<RdpPacket>>,
+    active: Option<oneshot::Sender<Reply>>,
     waiting: VecDeque<Queued>,
 }
 
@@ -158,7 +161,8 @@ impl RdpClient {
     /// Sends `{"to": to, "type": method, ..params}` and waits for that actor's reply.
     ///
     /// The raw access, the counterpart of `BidiClient::send_raw_command`. An error
-    /// reply becomes [`BidiError::ProtocolError`].
+    /// reply becomes [`BidiError::ProtocolError`], and one that cannot be parsed
+    /// [`BidiError::UnreadableReply`].
     ///
     /// Requests to one actor are answered in order, so a second request waits for
     /// the first. An actor that never answers therefore blocks its own queue: its
@@ -175,7 +179,8 @@ impl RdpClient {
         let reply = self.enqueue(to, payload)?;
 
         match timeout(self.default_timeout, reply).await {
-            Ok(Ok(packet)) => into_result(packet),
+            Ok(Ok(Ok(packet))) => into_result(packet),
+            Ok(Ok(Err(source))) => Err(BidiError::unreadable(method, source)),
             // The responder was dropped: the connection went away while waiting.
             Ok(Err(_)) => Err(BidiError::Disconnected),
             Err(_) => {
@@ -307,7 +312,7 @@ impl RdpClient {
     }
 
     /// Puts a request on the wire if its actor is idle, or in the actor's queue.
-    fn enqueue(&self, to: &str, payload: String) -> BidiResult<oneshot::Receiver<RdpPacket>> {
+    fn enqueue(&self, to: &str, payload: String) -> BidiResult<oneshot::Receiver<Reply>> {
         let (responder, reply) = oneshot::channel();
         let mut actors = self
             .actors
@@ -411,7 +416,8 @@ struct RdpRouter {
 
 impl Router for RdpRouter {
     fn route(&mut self, text: &str) {
-        // A frame we cannot parse is dropped: it must never take the connection down.
+        // A frame we cannot parse fails the request it answers and nothing else: it
+        // must never take the connection down.
         let packet = match RdpPacket::parse(text) {
             Ok(packet) => packet,
             Err(error) => {
@@ -419,6 +425,7 @@ impl Router for RdpRouter {
                     "Discarded an unparsable RDP message of {} bytes: {error}",
                     text.len()
                 );
+                self.fail_unreadable(text, error);
                 return;
             }
         };
@@ -438,6 +445,20 @@ impl Router for RdpRouter {
 
     fn on_disconnect(&mut self) {
         transport::fail_pending(&self.actors);
+    }
+}
+
+impl RdpRouter {
+    /// Fails the request that `text`, an unparsable packet, answers, and puts the
+    /// next one of its actor on the wire: the actor would stay blocked for the
+    /// rest of the connection, waiting for a reply that has already come.
+    fn fail_unreadable(&self, text: &str, error: serde_json::Error) {
+        let Some(from) = unreadable_reply_from(text) else {
+            return;
+        };
+        if let Err(error) = answer(&self.actors, &self.writer, &from, Err(error)) {
+            debug!("Could not route an RDP message: {error}");
+        }
     }
 }
 
@@ -471,23 +492,34 @@ fn deliver_reply(
     let Some(from) = packet.from.clone() else {
         return Ok(Some(packet));
     };
+    let unclaimed = answer(actors, writer, &from, Ok(packet))?;
+    Ok(unclaimed.and_then(Result::ok))
+}
 
+/// Gives `reply` to the request on the wire for the actor `from`, and puts the
+/// next one there. Hands it back if there is no such request.
+fn answer(
+    actors: &Actors,
+    writer: &WeakWriter,
+    from: &str,
+    reply: Reply,
+) -> BidiResult<Option<Reply>> {
     let mut actors = actors
         .lock()
         .map_err(|_| BidiError::poisoned_lock(ACTOR_QUEUES))?;
-    let Some(queue) = actors.get_mut(&from) else {
-        return Ok(Some(packet));
+    let Some(queue) = actors.get_mut(from) else {
+        return Ok(Some(reply));
     };
     let Some(waiting_for_it) = queue.active.take() else {
-        return Ok(Some(packet));
+        return Ok(Some(reply));
     };
 
     trace!("Received the reply of {from}");
     // A closed receiver means the caller gave up; the reply is consumed all the same.
-    let _ = waiting_for_it.send(packet);
+    let _ = waiting_for_it.send(reply);
     promote_next(queue, writer);
     if queue.is_idle() {
-        actors.remove(&from);
+        actors.remove(from);
     }
     Ok(None)
 }
@@ -511,7 +543,7 @@ fn promote_next(queue: &mut ActorQueue, writer: &WeakWriter) {
 mod tests {
     use super::*;
     use crate::test_support::{
-        MockOptions, MockServer, capture_logs, fixture, rdp_firefox_like, rdp_reply, silent,
+        MockOptions, MockServer, capture_logs, fixture, nested, rdp_firefox_like, rdp_reply, silent,
     };
     use serde_json::json;
     use tokio::task::JoinHandle;
@@ -1136,5 +1168,116 @@ mod tests {
         }
         // And nothing was asked of Firefox
         server.assert_no_command(QUIET).await;
+    }
+
+    /// A frame from `actor` nested `levels` deep, with the other `fields` (JSON
+    /// members, each after a comma) at its top.
+    fn deep_frame(actor: &str, fields: &str, levels: usize) -> String {
+        let tree = nested(levels - 1);
+        format!(r#"{{"tree":{tree},"from":"{actor}"{fields}}}"#)
+    }
+
+    /// RDP-38: A reply that cannot be parsed fails its request at once, and the
+    /// next one to that actor is sent: it was dropped and the actor stayed
+    /// blocked for the rest of the connection (#4).
+    #[tokio::test]
+    async fn unreadable_reply_frees_its_actor() {
+        // Given a request on the wire and another queued behind it, with a
+        // timeout far longer than the test
+        let mut server = MockServer::start_rdp(silent()).await;
+        let client = RdpClient::connect(&server.host(), Duration::from_secs(60))
+            .await
+            .expect("connect");
+        let first = call(&client, "a", "first");
+        server.next_command().await;
+        let second = call(&client, "a", "second");
+        server.assert_no_command(QUIET).await;
+
+        // When the reply to the first nests too deep to be parsed
+        server.push_raw(&deep_frame("a", r#","type":"function""#, 5000));
+
+        // Then it fails naming the request and the reason
+        let error = failure(finish(first).await);
+        assert!(
+            matches!(&error, BidiError::UnreadableReply { method, .. } if method == "first"),
+            "{error:?}"
+        );
+        // And the second goes out and gets its own reply
+        assert_eq!(server.next_command().await["type"], "second");
+        server.push(rdp_reply("a", json!({ "answer": 2 })));
+        assert_eq!(finish(second).await.expect("reply").body["answer"], 2);
+        assert_eq!(tracked_actors(&client), 0);
+    }
+
+    /// RDP-39: A notification that cannot be parsed answers no request, even
+    /// from an actor that owes a reply (#4).
+    #[tokio::test]
+    async fn unreadable_notification_is_not_taken_as_reply() {
+        // Given a request on the wire
+        let mut server = MockServer::start_rdp(silent()).await;
+        let client = connected(&server).await;
+        let pending = call(&client, "console1", "evaluateJSAsync");
+        server.next_command().await;
+
+        // When its actor sends a notification nested too deep, one from an actor
+        // that owes nothing comes too, and then the reply
+        server.push_raw(&deep_frame(
+            "console1",
+            r#","type":"evaluationResult""#,
+            5000,
+        ));
+        server.push_raw(&deep_frame("other", "", 5000));
+        server.push(rdp_reply("console1", json!({ "resultID": "1" })));
+
+        // Then the request gets the reply
+        let reply = finish(pending).await.expect("a reply");
+        assert_eq!(reply.body["resultID"], "1");
+    }
+
+    /// RDP-40: A late reply that cannot be parsed frees the actor of the request
+    /// that timed out (#4).
+    #[tokio::test]
+    async fn late_unreadable_reply_frees_its_actor() {
+        // Given a request that timed out and another queued behind it
+        let mut server = MockServer::start_rdp(silent()).await;
+        let client = RdpClient::connect(&server.host(), SHORT)
+            .await
+            .expect("connect");
+        let first = call(&client, "a", "first");
+        server.next_command().await;
+        failure(finish(first).await);
+        let second = call(&client, "a", "second");
+        server.assert_no_command(QUIET).await;
+
+        // When the reply Firefox owed comes, too deep to be parsed
+        server.push_raw(&deep_frame("a", "", 5000));
+
+        // Then the second goes out and gets its own reply
+        assert_eq!(server.next_command().await["type"], "second");
+        server.push(rdp_reply("a", json!({ "answer": 2 })));
+        assert_eq!(finish(second).await.expect("reply").body["answer"], 2);
+    }
+
+    /// RDP-41: A reply and a notification nested deeper than serde_json reads by
+    /// default arrive whole (#4).
+    #[tokio::test]
+    async fn deep_packets_are_received() {
+        // Given a request on the wire and a subscriber
+        let mut server = MockServer::start_rdp(silent()).await;
+        let client = connected(&server).await;
+        let mut paused = client.on_type("paused");
+        let pending = call(&client, "frame1", "getEnvironment");
+        server.next_command().await;
+
+        // When a notification and the reply come, 300 levels deep
+        server.push_raw(&deep_frame("thread1", r#","type":"paused""#, 300));
+        server.push_raw(&deep_frame("frame1", r#","type":"function""#, 300));
+
+        // Then both arrive whole
+        let tree = nested(299);
+        let notification = next_packet(&mut paused).await;
+        assert_eq!(notification.body["tree"].to_string(), tree);
+        let reply = finish(pending).await.expect("a reply");
+        assert_eq!(reply.body["tree"].to_string(), tree);
     }
 }

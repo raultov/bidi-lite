@@ -16,7 +16,8 @@ pub enum BidiError {
     #[error("WebSocket error: {0}")]
     Ws(#[from] tokio_tungstenite::tungstenite::Error),
 
-    /// A command could not be serialized or a message could not be parsed.
+    /// A command could not be serialized (it was not sent), or a reply that was
+    /// read is not of the shape a helper expects.
     #[error("Serialization error: {0}")]
     Json(#[from] serde_json::Error),
 
@@ -63,6 +64,18 @@ pub enum BidiError {
     Lagged {
         /// Number of events that went missing.
         skipped: u64,
+    },
+
+    /// The browser answered a command, but its reply could not be parsed: it
+    /// nests deeper than this crate reads, or is no valid message.
+    ///
+    /// The command has run: sending it again repeats its effects.
+    #[error("The reply to {method} could not be read: {source}")]
+    UnreadableReply {
+        /// Name of the command whose reply it was.
+        method: String,
+        /// Why it could not be parsed.
+        source: serde_json::Error,
     },
 }
 
@@ -150,6 +163,14 @@ impl BidiError {
             error: code.to_string(),
             message,
             stacktrace: None,
+        }
+    }
+
+    /// The error for the reply to `method`, which could not be parsed.
+    pub(crate) fn unreadable(method: &str, source: serde_json::Error) -> Self {
+        Self::UnreadableReply {
+            method: method.to_string(),
+            source,
         }
     }
 

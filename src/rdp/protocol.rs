@@ -6,8 +6,9 @@
 //! fields routing needs, so a field Firefox adds never breaks parsing.
 
 use crate::error::{BidiError, BidiResult};
+use crate::nesting;
 use crate::protocol::str_at;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// Notification `type`s: a packet carrying one of these is never a reply.
@@ -50,11 +51,12 @@ pub struct RdpPacket {
 }
 
 impl RdpPacket {
-    /// Parses one text frame. Fails if it is not a JSON object.
+    /// Parses one text frame. Fails if it is not a JSON object, or nests more
+    /// than 320 levels deep.
     pub fn parse(text: &str) -> Result<Self, serde_json::Error> {
         // Parsed as a map so that anything but an object is rejected, and only once:
         // the typed fields are copied out of it and the map becomes the body.
-        let fields: Map<String, Value> = serde_json::from_str(text)?;
+        let fields: Map<String, Value> = nesting::parse(text)?;
         let field = |name: &str| fields.get(name).and_then(Value::as_str).map(str::to_string);
         Ok(Self {
             from: field("from"),
@@ -72,15 +74,33 @@ impl RdpPacket {
 
     /// Whether the packet is one of the [`UNSOLICITED_TYPES`].
     pub fn is_notification(&self) -> bool {
-        self.r#type
-            .as_deref()
-            .is_some_and(|kind| UNSOLICITED_TYPES.contains(&kind))
+        is_unsolicited(self.r#type.as_deref())
     }
 
     /// The string at the top level of the packet under `field`, if any.
     pub fn str_field(&self, field: &str) -> Option<&str> {
         self.body.get(field)?.as_str()
     }
+}
+
+/// Whether a packet of type `kind` is one of the [`UNSOLICITED_TYPES`].
+fn is_unsolicited(kind: Option<&str>) -> bool {
+    kind.is_some_and(|kind| UNSOLICITED_TYPES.contains(&kind))
+}
+
+/// The actor whose reply `text`, a packet that cannot be parsed, is. `None` for
+/// a notification, and for what names no actor (or is no JSON at all).
+pub(crate) fn unreadable_reply_from(text: &str) -> Option<String> {
+    /// serde_json skips the fields not named here, however deep they nest.
+    #[derive(Deserialize)]
+    struct Origin {
+        from: Option<String>,
+        r#type: Option<String>,
+    }
+    let origin: Origin = serde_json::from_str(text).ok()?;
+    origin
+        .from
+        .filter(|_| !is_unsolicited(origin.r#type.as_deref()))
 }
 
 /// The actor at `path` in the reply to `method`, or the missing-field error

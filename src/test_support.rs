@@ -296,6 +296,11 @@ async fn send_json(sink: &mut MockSink, value: &Value) -> Result<(), WsError> {
     sink.send(Message::Text(value.to_string().into())).await
 }
 
+/// The JSON of an array nested `levels` deep.
+pub(crate) fn nested(levels: usize) -> String {
+    "[".repeat(levels) + &"]".repeat(levels)
+}
+
 /// `{"type":"success","id":..,"result":..}`
 pub(crate) fn success(id: &Value, result: Value) -> Value {
     json!({ "type": "success", "id": id, "result": result })

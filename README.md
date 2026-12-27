@@ -116,7 +116,18 @@ in one frame, and the WebSocket library's default 16 MiB frame limit used to
 close the connection on a larger reply (a huge `script.evaluate` result, a big
 page or source).
 
-### Lone surrogates
+### Deeply nested messages
+
+serde_json refuses JSON nested 128 levels deep or more by default, and Firefox
+sends deeper messages: BiDi takes two levels per level of a value, so an array
+63 levels deep was enough to lose the reply to `script.evaluate` (or the
+`log.entryAdded` of a `console.log`), and so was `Debugger::frame_environment` in
+a frame inside some 60 nested functions. A connection (BiDi or RDP) reads
+messages up to 320 levels deep, as `cdp-lite`. Firefox 162 goes on to some 2 000:
+past the 320 a command fails with `BidiError::UnreadableReply` (see below), and
+an event is **lost** (logged, no error).
+
+### Lone surrogates and unparsable messages
 
 A page can hold a string with half of a UTF-16 surrogate pair (`'a\ud800'`),
 which Firefox writes in its JSON as the escape `\ud800`. Rust strings cannot
@@ -125,6 +136,12 @@ command waited for the timeout, and an event was lost. Before routing, every
 message (BiDi and RDP) has each lone surrogate escape replaced by `\ufffd`
 (U+FFFD), as `String.prototype.toWellFormed` does in the page; a surrogate
 pair is kept.
+
+A message that still cannot be parsed is logged (its size, never its content)
+and never closes the connection. If it answers a command or an RDP request, that
+one fails at once with `BidiError::UnreadableReply`, which gives the reason, and
+the next request queued for that RDP actor goes out. Firefox has run it by then:
+sending it again repeats its effects.
 
 ### Event loss and `BidiError::Lagged`
 
@@ -188,6 +205,7 @@ use `http(s):`, `file:` or `about:blank`.
 | `set_discover_targets` | `set_discover_contexts` |
 | `TargetInfo` | `ContextInfo` |
 | `CdpError::ProtocolError{code: i64}` | `BidiError::ProtocolError{error: String}` |
+| `CdpError::UnreadableReply` | `BidiError::UnreadableReply` |
 | `Runtime.evaluate` | `script.evaluate` + `tab.script_target()` |
 | `Debugger.enable` | `RdpClient::connect` + `Debugger::attach*` |
 | `Debugger.setBreakpointByUrl` | `Debugger::set_breakpoint` |

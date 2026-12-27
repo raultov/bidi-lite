@@ -6,10 +6,11 @@
 
 use crate::error::{BidiError, BidiResult};
 use crate::event_filter::EventFilter;
+use crate::nesting;
 use crate::protocol::{WsCommand, WsResponse};
 use crate::session::SessionSlot;
 use crate::transport::{self, Connection, Router};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,12 +41,15 @@ pub const EVENT_CHANNEL_CAPACITY: usize = 4096;
 /// connection too.
 pub const MAX_MESSAGE_SIZE: usize = 256 << 20;
 
+/// What answers a command: its reply, or why that could not be parsed.
+type Reply = serde_json::Result<WsResponse>;
+
 /// Commands awaiting the reply that carries their `id`.
 ///
 /// One map per connection, shared with the reader task: every tab's replies
 /// route through it, which is why ids are allocated per connection and not per
 /// browsing context.
-type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<WsResponse>>>>;
+type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>;
 
 /// A connection to a BiDi remote end.
 ///
@@ -132,7 +136,8 @@ impl BidiClient {
     ///
     /// `params` is sent verbatim and must serialize to a JSON object; use
     /// [`NoParams`](crate::protocol::NoParams) for `{}`. A BiDi error reply
-    /// becomes [`BidiError::ProtocolError`].
+    /// becomes [`BidiError::ProtocolError`], and one that cannot be parsed
+    /// [`BidiError::UnreadableReply`].
     pub async fn send_raw_command<P: Serialize>(
         &self,
         method: &str,
@@ -168,7 +173,7 @@ impl BidiClient {
         self.connection.is_alive.load(Ordering::SeqCst)
     }
 
-    fn register_pending(&self, id: u64) -> BidiResult<oneshot::Receiver<WsResponse>> {
+    fn register_pending(&self, id: u64) -> BidiResult<oneshot::Receiver<Reply>> {
         let (responder, reply) = oneshot::channel();
         let mut pending = self
             .pending_requests
@@ -187,10 +192,11 @@ impl BidiClient {
     async fn await_reply(
         &self,
         method: &str,
-        reply: oneshot::Receiver<WsResponse>,
+        reply: oneshot::Receiver<Reply>,
     ) -> BidiResult<WsResponse> {
         match timeout(self.default_timeout, reply).await {
-            Ok(Ok(response)) => into_result(response),
+            Ok(Ok(Ok(response))) => into_result(response),
+            Ok(Ok(Err(source))) => Err(BidiError::unreadable(method, source)),
             // The responder was dropped: the connection went away while waiting.
             Ok(Err(_)) => Err(BidiError::Disconnected),
             Err(_) => Err(BidiError::Timeout {
@@ -242,20 +248,20 @@ struct BidiRouter {
 
 impl Router for BidiRouter {
     fn route(&mut self, text: &str) {
-        // A frame we cannot parse is dropped: a remote end may add fields or messages
-        // we do not know, and that must never take the connection down.
-        let response = match serde_json::from_str::<WsResponse>(text) {
-            Ok(response) => response,
+        // A frame we cannot parse fails the command it answers and nothing else: a
+        // remote end may add fields or messages we do not know, and that must never
+        // take the connection down.
+        let routed = match nesting::parse(text) {
+            Ok(response) => route_message(response, &self.pending, &self.event_tx, text),
             Err(error) => {
                 debug!(
                     "Discarded an unparsable BiDi message of {} bytes: {error}",
                     text.len()
                 );
-                return;
+                fail_unreadable(text, error, &self.pending)
             }
         };
-
-        if let Err(error) = route_message(response, &self.pending, &self.event_tx, text) {
+        if let Err(error) = routed {
             debug!("Could not route a BiDi message: {error}");
         }
     }
@@ -276,7 +282,7 @@ fn route_message(
     raw: &str,
 ) -> BidiResult<()> {
     if let Some(id) = response.id {
-        deliver(pending, id, response)?;
+        deliver(pending, id, Ok(response))?;
     } else if response.is_event() && response.method.is_some() {
         trace!("BiDi event: {:?}", response.method);
         // No subscriber at the moment is fine: the event is simply not wanted.
@@ -294,8 +300,29 @@ fn route_message(
     Ok(())
 }
 
+/// The `id` of a message that cannot be parsed. serde_json skips the fields not
+/// named here, however deep they nest.
+#[derive(Deserialize)]
+struct MessageId {
+    id: Option<u64>,
+}
+
+/// Fails the command that `text`, an unparsable message, answers: it would wait
+/// for its whole timeout. A message without an `id` that can be read (an event,
+/// or no JSON at all) answers none.
+fn fail_unreadable(
+    text: &str,
+    error: serde_json::Error,
+    pending: &PendingRequests,
+) -> BidiResult<()> {
+    match serde_json::from_str(text) {
+        Ok(MessageId { id: Some(id) }) => deliver(pending, id, Err(error)),
+        _ => Ok(()),
+    }
+}
+
 /// Gives a reply to the caller waiting for `id`, if there still is one.
-fn deliver(pending: &PendingRequests, id: u64, response: WsResponse) -> BidiResult<()> {
+fn deliver(pending: &PendingRequests, id: u64, reply: Reply) -> BidiResult<()> {
     let responder = pending
         .lock()
         .map_err(|_| BidiError::poisoned_lock("pending-requests"))?
@@ -305,7 +332,7 @@ fn deliver(pending: &PendingRequests, id: u64, response: WsResponse) -> BidiResu
         Some(responder) => {
             trace!("Received expected id {id}");
             // The caller may have timed out and gone away; its reply is no longer wanted.
-            let _ = responder.send(response);
+            let _ = responder.send(reply);
         }
         None => trace!("Discarded message with id {id} (no listener found)"),
     }
@@ -339,7 +366,7 @@ pub(crate) fn test_client(
 mod tests {
     use super::*;
     use crate::protocol::NoParams;
-    use crate::test_support::{MockServer, capture_logs, firefox_like, silent, success};
+    use crate::test_support::{MockServer, capture_logs, firefox_like, nested, silent, success};
     use serde_json::{Value, json};
     use tokio::sync::mpsc;
     use tokio::task::JoinHandle;
@@ -396,7 +423,7 @@ mod tests {
         Arc::new(Mutex::new(HashMap::new()))
     }
 
-    fn wait_for(pending: &PendingRequests, id: u64) -> oneshot::Receiver<WsResponse> {
+    fn wait_for(pending: &PendingRequests, id: u64) -> oneshot::Receiver<Reply> {
         let (tx, rx) = oneshot::channel();
         pending.lock().expect("lock").insert(id, tx);
         rx
@@ -887,5 +914,71 @@ mod tests {
         assert_eq!(event.params.expect("params")["text"], "c\u{FFFD}");
         let reply = finish(in_flight).await.expect("the reply");
         assert_eq!(reply.result.expect("a result")["value"], "a\u{FFFD}b");
+    }
+
+    /// CLI-25: A reply that cannot be parsed (here, nested too deep) fails its
+    /// command at once and says why: it waited for its whole timeout, as if
+    /// Firefox had not answered (#4).
+    #[tokio::test]
+    async fn unreadable_reply_fails_its_command_at_once() {
+        // Given a command on the wire, with a timeout far longer than the test
+        let mut server = MockServer::start(silent()).await;
+        let client = BidiClient::connect(&server.ws_url(), Duration::from_secs(60))
+            .await
+            .expect("connect");
+        let in_flight = call(&client, "script.evaluate", NoParams);
+        let id = server.next_command().await["id"].clone();
+
+        // When its reply nests too deep to be parsed, with the id after it
+        let tree = nested(5000);
+        server.push_raw(&format!(
+            r#"{{"type":"success","result":{{"tree":{tree}}},"id":{id}}}"#
+        ));
+
+        // Then it fails naming the command and the reason
+        let error = finish(in_flight).await.expect_err("it is not read");
+        assert!(
+            matches!(&error, BidiError::UnreadableReply { method, .. } if method == "script.evaluate"),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains("recursion limit exceeded"),
+            "{error}"
+        );
+        // And nothing is left pending and the connection goes on
+        assert_eq!(pending_len(&client), 0);
+        assert!(client.is_connected());
+    }
+
+    /// CLI-26: A reply and an event nested deeper than serde_json reads by
+    /// default arrive whole (#4).
+    #[tokio::test]
+    async fn deep_messages_are_received() {
+        // Given a command on the wire and a subscriber
+        let mut server = MockServer::start(silent()).await;
+        let client = BidiClient::connect(&server.ws_url(), WAIT)
+            .await
+            .expect("connect");
+        let mut events = client.on_module("log");
+        let in_flight = call(&client, "script.evaluate", NoParams);
+        let id = server.next_command().await["id"].clone();
+
+        // When an event and its reply come, 300 levels deep
+        let tree = nested(298);
+        server.push_raw(&format!(
+            r#"{{"type":"event","method":"log.entryAdded","params":{{"args":{tree}}}}}"#
+        ));
+        server.push_raw(&format!(
+            r#"{{"type":"success","id":{id},"result":{{"tree":{tree}}}}}"#
+        ));
+
+        // Then both arrive whole
+        let event = timeout(WAIT, events.next())
+            .await
+            .expect("an event within 2 s");
+        let event = event.expect("the stream is open").expect("not a lag");
+        assert_eq!(event.params.expect("params")["args"].to_string(), tree);
+        let reply = finish(in_flight).await.expect("the reply");
+        assert_eq!(reply.result.expect("a result")["tree"].to_string(), tree);
     }
 }

@@ -85,7 +85,9 @@ top of `cdp-lite` and `bidi-lite`.
   until `subscribe_events` is called. Lag is reported as
   `BidiError::Lagged { skipped }`, never swallowed.
 - **A malformed message never kills a connection** (logged with `debug!` and
-  dropped).
+  dropped), and never leaves anyone waiting: if it answers a command or an RDP
+  request, that one fails with `BidiError::UnreadableReply` and the actor takes
+  its next request.
 
 ## Layout
 
@@ -96,6 +98,7 @@ src/
 ├── error.rs          BidiError, BidiResult, error codes
 ├── transport.rs      WebSocket connect, writer task, reader loop (shared)
 ├── well_formed.rs    lone surrogate escapes replaced before a frame is routed
+├── nesting.rs        frames nested deeper than serde_json's default are parsed, up to a bound
 ├── client.rs         BidiClient: connect, command dispatch, reply/event routing
 ├── session.rs        impl BidiClient: session lifecycle and event subscriptions
 ├── event_filter.rs   EventFilter<T>: module/context (BiDi) or type/actor (RDP) filters

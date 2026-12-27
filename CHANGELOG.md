@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A reply that cannot be parsed no longer blocks its RDP actor. It was dropped,
+  so the actor's request timed out and every later one to it did too, never sent,
+  for the rest of the connection. The request now fails at once, and the next one
+  goes out (#4).
+- A BiDi command whose reply cannot be parsed fails at once, with the reason,
+  instead of at its timeout (#4).
+- A message nested 128 levels of JSON deep or more, which serde_json refuses by
+  default, is read up to 320 levels, on BiDi and RDP connections alike. The
+  `script.evaluate` or the `console.log` of an array 63 levels deep was enough to
+  lose the reply or the event, and so was `Debugger::frame_environment` in a frame
+  inside some 60 nested functions. Firefox sends up to some 2 000 levels: an
+  event past the 320 is still lost (#4).
+- A `session.new` whose reply cannot be parsed is followed by `session.end`, as
+  one that times out: the session nobody held made Firefox refuse any other.
+
+### Added
+- `BidiError::UnreadableReply { method, source }`, the error of such a command or
+  request, which was `BidiError::Timeout`. Firefox has run it by then.
+
 ## [0.1.9] - 2026-12-04
 
 ### Fixed
